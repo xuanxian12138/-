@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>手势粒子星球</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000008; overflow: hidden; font-family: 'Segoe UI', sans-serif; user-select: none; -webkit-user-select: none; }
+  #threeCanvas { display: block; }
+  #handPreview { position: fixed; right: 20px; bottom: 20px; width: 240px; height: 180px; border-radius: 12px; border: 2px solid rgba(255,255,255,0.25); background: rgba(0,0,0,0.6); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  #hint { position: fixed; top: 30px; left: 50%; transform: translateX(-50%); color: rgba(255,255,255,0.55); font-size: 13px; letter-spacing: 1px; pointer-events: none; text-align: center; }
+  #info { position: fixed; left: 24px; top: 50%; transform: translateY(-50%); color: rgba(255,255,255,0.45); font-size: 11px; pointer-events: none; line-height: 2.2; }
+  #info span { font-weight: 700; }
+  #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #ff9944; font-size: 18px; letter-spacing: 2px; pointer-events: none; transition: opacity 0.6s; }
+</style>
+</head>
+<body>
+<canvas id="threeCanvas"></canvas>
+<canvas id="handPreview" width="240" height="180"></canvas>
+<div id="hint">五指张开 → 靠近 &nbsp;|&nbsp; 握拳 → 远离 &nbsp;|&nbsp; 旋转手掌 → 旋转 &nbsp;|&nbsp; ✌ V手势 → 切换模型</div>
+<div id="info">模型: <span id="modelVal" style="color:#ff9944">橙色星球</span><br>距离: <span id="distVal">8.0</span><br>手势: <span id="gestureVal">--</span><br>开度: <span id="openVal">--</span><br>旋转: <span id="rotVal">0°</span></div>
+<div id="loading">✦ 星球加载中 ✦</div>
+<video id="camVideo" playsinline style="display:none;"></video>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ── DOM ──
+const threeCanvas = document.getElementById('threeCanvas');
+const handCanvas  = document.getElementById('handPreview');
+const handCtx     = handCanvas.getContext('2d');
+const camVideo    = document.getElementById('camVideo');
+const loadingEl   = document.getElementById('loading');
+const modelValEl  = document.getElementById('modelVal');
+const distValEl   = document.getElementById('distVal');
+const gestureValEl= document.getElementById('gestureVal');
+const openValEl   = document.getElementById('openVal');
+const rotValEl    = document.getElementById('rotVal');
+
+// ── THREE ──
+const renderer = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 3));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x000008, 1);
+const scene  = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth/window.innerHeight, 0.3, 80);
+camera.position.set(0, 0, 8); camera.lookAt(0,0,0);
+let cameraDistance = 8, cameraAzimuth = 0, cameraPolar = 0;
+let targetDistance = 8, targetAzimuth  = 0;
+const MIN_DIST = 3.5, MAX_DIST = 15;
+
+// ── 贴图 ──
+function makeGlowTex(r1,g1,b1, r2,g2,b2, size=256) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(size/2,size/2,0, size/2,size/2,size/2);
+  g.addColorStop(0,`rgba(${r1},${g1},${b1},1)`);
+  g.addColorStop(0.2,`rgba(${r1},${g1},${b1},0.95)`);
+  g.addColorStop(0.55,`rgba(${r2},${g2},${b2},0.6)`);
+  g.addColorStop(1,'transparent');
+  ctx.fillStyle=g; ctx.fillRect(0,0,size,size);
+  return new THREE.CanvasTexture(c);
+}
+const warmTex  = makeGlowTex(255,200,100, 255,90,20);
+const coolTex  = makeGlowTex(255,255,255, 140,200,255);
+const redTex   = makeGlowTex(255,130,100, 220,30,10);
+const blueTex  = makeGlowTex(120,170,255, 30,50,200);
+const whiteTex = makeGlowTex(255,255,255, 200,220,255);
+const brightRingTex = makeGlowTex(255,255,255, 180,210,255);
+
+// ── 共用构建函数 ──
+function shellGeo(count, rMin, rMax, colFn) {
+  const pos = new Float32Array(count*3), col = new Float32Array(count*3);
+  for (let i=0; i<count; i++) {
+    const r = rMin+Math.random()*(rMax-rMin);
+    const theta=Math.random()*Math.PI*2, phi=Math.acos(2*Math.random()-1);
+    const x=r*Math.sin(phi)*Math.cos(theta), y=r*Math.sin(phi)*Math.sin(theta), z=r*Math.cos(phi);
+    pos[i*3]=x; pos[i*3+1]=y; pos[i*3+2]=z;
+    const [cr,cg,cb]=colFn(x,y,z,r);
+    col[i*3]=cr; col[i*3+1]=cg; col[i*3+2]=cb;
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.BufferAttribute(col,3));
+  return g;
+}
+
+// 平面圆盘粒子（x-z平面）
+function discGeo(count, maxR, thick, colFn) {
+  const pos = new Float32Array(count*3), col = new Float32Array(count*3);
+  for (let i=0; i<count; i++) {
+    const r = Math.sqrt(Math.random())*maxR;
+    const theta=Math.random()*Math.PI*2;
+    const x=r*Math.cos(theta), z=r*Math.sin(theta);
+    const y=(Math.random()-0.5)*thick;
+    pos[i*3]=x; pos[i*3+1]=y; pos[i*3+2]=z;
+    const [cr,cg,cb]=colFn(x,y,z,r);
+    col[i*3]=cr; col[i*3+1]=cg; col[i*3+2]=cb;
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.BufferAttribute(col,3));
+  return g;
+}
+
+function ringGeo(count, innerR, outerR, hex) {
+  const pos = new Float32Array(count*3), col = new Float32Array(count*3);
+  const c3 = new THREE.Color(hex);
+  for (let i=0; i<count; i++) {
+    const r = innerR+Math.random()*(outerR-innerR);
+    const t = Math.random()*Math.PI*2;
+    pos[i*3]=r*Math.cos(t); pos[i*3+1]=(Math.random()-0.5)*0.1; pos[i*3+2]=r*Math.sin(t);
+    const b=0.75+Math.random()*0.25;
+    col[i*3]=Math.min(1,c3.r*b); col[i*3+1]=Math.min(1,c3.g*b); col[i*3+2]=Math.min(1,c3.b*b);
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.BufferAttribute(col,3));
+  return g;
+}
+
+function ringMat(baseSize, tex) {
+  return new THREE.PointsMaterial({ size:baseSize, map:tex||brightRingTex, vertexColors:true, blending:THREE.AdditiveBlending, depthWrite:false, depthTest:true, transparent:true, opacity:0.85 });
+}
+
+function makeRing(count, innerR, outerR, hex, baseSize, tex) {
+  const m = new THREE.Points(ringGeo(count,innerR,outerR,hex), ringMat(baseSize,tex));
+  m.rotation.x = 0.35; return m;
+}
+
+function makeShell(count, rMin, rMax, colFn, baseSize, tex, op) {
+  return new THREE.Points(shellGeo(count,rMin,rMax,colFn),
+    new THREE.PointsMaterial({ size:baseSize, map:tex||warmTex, vertexColors:true, blending:THREE.AdditiveBlending, depthWrite:false, depthTest:true, transparent:true, opacity:op }));
+}
+
+function makeDisc(count, maxR, thick, colFn, baseSize, tex, op) {
+  return new THREE.Points(discGeo(count,maxR,thick,colFn),
+    new THREE.PointsMaterial({ size:baseSize, map:tex||warmTex, vertexColors:true, blending:THREE.AdditiveBlending, depthWrite:false, depthTest:true, transparent:true, opacity:op }));
+}
+
+// ════════════════════════════════════════════
+//  模型 0：橙色星球 (球体)
+// ════════════════════════════════════════════
+const model0 = new THREE.Group();
+const m0 = {};
+m0.outer = makeShell(12000,1.35,1.65,(x,y,z,r)=>{const lat=Math.abs(y)/r;return[1,0.35+0.33*(1-lat),0.04+0.16*lat]},0.045,warmTex,0.92);
+m0.mid   = makeShell(4000,1.18,1.42,(x,y,z,r)=>{const lat=Math.abs(y)/r;return[0.98,0.50+0.24*(1-lat),0.08+0.12*lat]},0.045,warmTex,0.8);
+m0.inner = makeShell(1500,0.9,1.25,(x,y,z,r)=>{const lat=Math.abs(y)/r;return[0.95,0.55+0.18*(1-lat),0.10+0.10*lat]},0.04,warmTex,0.72);
+m0.core  = makeShell(2000,0.1,0.95,()=>[0.85,0.45,0.08],0.035,warmTex,0.6);
+m0.ring1 = makeRing(2500,2.0,2.5,'#ffffff',0.036,brightRingTex);
+m0.ring2 = makeRing(2000,2.7,3.2,'#eef8ff',0.034,brightRingTex);
+m0.ring3 = makeRing(2000,3.5,4.2,'#fff4e8',0.030,brightRingTex);
+Object.values(m0).forEach(o=>model0.add(o));
+scene.add(model0);
+
+// ════════════════════════════════════════════
+//  模型 1：红蓝正方体
+// ════════════════════════════════════════════
+const model1 = new THREE.Group();
+const CUBE_HALF = 1.6;
+
+// 正方体表面粒子
+function cubeFaceGeo(count) {
+  const pos = new Float32Array(count*3), col = new Float32Array(count*3);
+  for (let i=0; i<count; i++) {
+    // 随机选一个面
+    const face = Math.floor(Math.random()*6);
+    const u = (Math.random()-0.5)*2*CUBE_HALF;
+    const v = (Math.random()-0.5)*2*CUBE_HALF;
+    let x,y,z;
+    switch(face) {
+      case 0: x=CUBE_HALF; y=u; z=v; break;    // +X
+      case 1: x=-CUBE_HALF; y=u; z=v; break;   // -X
+      case 2: x=u; y=CUBE_HALF; z=v; break;    // +Y
+      case 3: x=u; y=-CUBE_HALF; z=v; break;   // -Y
+      case 4: x=u; y=v; z=CUBE_HALF; break;    // +Z
+      case 5: x=u; y=v; z=-CUBE_HALF; break;   // -Z
+    }
+    pos[i*3]=x; pos[i*3+1]=y; pos[i*3+2]=z;
+
+    // 颜色：边角→红，面心→蓝
+    const edgeDist = CUBE_HALF - Math.max(Math.abs(x),Math.abs(y),Math.abs(z)) + 0.15;
+    const edgeT = Math.max(0, Math.min(1, edgeDist/(CUBE_HALF*0.6)));
+    if (edgeT < 0.35) {
+      // 边角红色
+      col[i*3]=0.95; col[i*3+1]=0.1+0.2*(1-edgeT); col[i*3+2]=0.06+0.15*(1-edgeT);
+    } else {
+      // 面心蓝色
+      const bt = (edgeT-0.35)/0.65;
+      col[i*3]=0.05+0.15*bt; col[i*3+1]=0.1+0.3*bt; col[i*3+2]=0.7+0.3*bt;
+    }
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.BufferAttribute(col,3));
+  return g;
+}
+
+// 棱边高亮
+function cubeEdgeGeo(count) {
+  const pos = new Float32Array(count*3), col = new Float32Array(count*3);
+  const edges = [
+    [-1,-1,-1],[1,-1,-1], [1,-1,-1],[1,1,-1], [1,1,-1],[-1,1,-1], [-1,1,-1],[-1,-1,-1],
+    [-1,-1,1],[1,-1,1], [1,-1,1],[1,1,1], [1,1,1],[-1,1,1], [-1,1,1],[-1,-1,1],
+    [-1,-1,-1],[-1,-1,1], [1,-1,-1],[1,-1,1], [1,1,-1],[1,1,1], [-1,1,-1],[-1,1,1],
+  ];
+  for (let i=0; i<count; i++) {
+    const ei = Math.floor(Math.random()*12)*2;
+    const t = Math.random();
+    const ax=edges[ei],ay=edges[ei+1],az=edges[ei+2];
+    const bx=edges[ei+3],by=edges[ei+4],bz=edges[ei+5];
+    pos[i*3]=(ax+(bx-ax)*t)*CUBE_HALF + (Math.random()-0.5)*0.06;
+    pos[i*3+1]=(ay+(by-ay)*t)*CUBE_HALF + (Math.random()-0.5)*0.06;
+    pos[i*3+2]=(az+(bz-az)*t)*CUBE_HALF + (Math.random()-0.5)*0.06;
+    col[i*3]=1; col[i*3+1]=0.5+Math.random()*0.5; col[i*3+2]=0.3+Math.random()*0.4;
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.BufferAttribute(col,3));
+  return g;
+}
+
+const m1 = {};
+m1.faces = new THREE.Points(cubeFaceGeo(20000),
+  new THREE.PointsMaterial({ size:0.04, map:warmTex, vertexColors:true, blending:THREE.AdditiveBlending, depthWrite:false, depthTest:true, transparent:true, opacity:0.9 }));
+m1.edges = new THREE.Points(cubeEdgeGeo(5000),
+  new THREE.PointsMaterial({ size:0.038, map:redTex, vertexColors:true, blending:THREE.AdditiveBlending, depthWrite:false, depthTest:true, transparent:true, opacity:0.92 }));
+
+// 5条星链
+m1.ring1 = makeRing(2500, 2.5, 2.9, '#ff6666', 0.036, redTex);
+m1.ring2 = makeRing(2200, 3.1, 3.6, '#6699ff', 0.034, blueTex);
+m1.ring3 = makeRing(2000, 3.8, 4.4, '#ffffff', 0.032, brightRingTex);
+m1.ring4 = makeRing(1800, 4.6, 5.2, '#ffaaaa', 0.028, redTex);
+m1.ring5 = makeRing(1600, 5.4, 6.2, '#aaccff', 0.026, blueTex);
+
+// 各环不同倾斜
+m1.ring1.rotation.x = 0.35;
+m1.ring2.rotation.x = -0.25;
+m1.ring3.rotation.x = 0.5;
+m1.ring4.rotation.z = 0.7; m1.ring4.rotation.x = 0.15;
+m1.ring5.rotation.z = -0.5; m1.ring5.rotation.x = -0.4;
+
+Object.values(m1).forEach(o=>model1.add(o));
+model1.visible = false;
+scene.add(model1);
+
+// ── 星空 ──
+function starGeo(count, rMin, rMax) {
+  const pos=new Float32Array(count*3), col=new Float32Array(count*3);
+  for (let i=0; i<count; i++) {
+    const r=rMin+Math.random()*(rMax-rMin), theta=Math.random()*Math.PI*2, phi=Math.acos(2*Math.random()-1);
+    pos[i*3]=r*Math.sin(phi)*Math.cos(theta); pos[i*3+1]=r*Math.sin(phi)*Math.sin(theta); pos[i*3+2]=r*Math.cos(phi);
+    const b=0.3+Math.random()*0.7;col[i*3]=b;col[i*3+1]=b;col[i*3+2]=b;
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.BufferAttribute(col,3));
+  return g;
+}
+const starMat = new THREE.PointsMaterial({ size:0.05, map:coolTex, vertexColors:true, blending:THREE.AdditiveBlending, depthWrite:false, depthTest:false, transparent:true, opacity:0.65 });
+const starsNear = new THREE.Points(starGeo(1500,5,9), starMat.clone());
+const starsFar  = new THREE.Points(starGeo(2000,9,20), starMat.clone());
+starsFar.material.opacity=0.45;
+scene.add(starsNear); scene.add(starsFar);
+
+// ── 摄像机 ──
+function updateCamera() {
+  cameraDistance += (targetDistance - cameraDistance)*0.15;
+  cameraAzimuth  += (targetAzimuth  - cameraAzimuth )*0.22;
+  cameraDistance = THREE.MathUtils.clamp(cameraDistance, MIN_DIST, MAX_DIST);
+  camera.position.set(cameraDistance*Math.sin(cameraAzimuth), cameraDistance*Math.sin(cameraPolar), cameraDistance*Math.cos(cameraAzimuth));
+  camera.lookAt(0,0,0);
+}
+
+// ── 手势 ──
+const WRIST=0, INDEX_TIP=8, MIDDLE_TIP=12, RING_TIP=16, PINKY_TIP=20, MIDDLE_MCP=9;
+const FINGER_TIPS=[INDEX_TIP,MIDDLE_TIP,RING_TIP,PINKY_TIP];
+
+let currentModel=0, lastSwitchTime=0;
+const SWITCH_COOLDOWN=1500;
+
+const handState={detected:false,openness:0.35,prevAngle:null,angleDelta:0};
+
+function tipDist(idx,lm,w){const t=lm[idx];return Math.sqrt((t.x-w.x)**2+(t.y-w.y)**2+((t.z||0)-(w.z||0))**2);}
+
+function analyzeHand(lm){
+  if(!lm||lm.length===0){handState.detected=false;return;}
+  handState.detected=true;
+  const w=lm[WRIST];
+  let sum=0;
+  for(const idx of FINGER_TIPS) sum+=tipDist(idx,lm,w);
+  handState.openness+=(sum/FINGER_TIPS.length - handState.openness)*0.4;
+
+  const idxD=tipDist(INDEX_TIP,lm,w), midD=tipDist(MIDDLE_TIP,lm,w);
+  const ringD=tipDist(RING_TIP,lm,w), pinkyD=tipDist(PINKY_TIP,lm,w);
+
+  // V手势：食指+中指长(>0.30)，无名指+小指短(<0.18)，且差异足够大
+  const straightD  = Math.max(idxD, midD);
+  const curledD    = Math.max(ringD, pinkyD);
+  const isV = straightD > 0.28 && curledD < 0.19 && (straightD - curledD) > 0.12;
+  if(isV && Date.now()-lastSwitchTime>SWITCH_COOLDOWN){
+    lastSwitchTime=Date.now();
+    currentModel=1-currentModel;
+    model0.visible=(currentModel===0);
+    model1.visible=(currentModel===1);
+  }
+  const mcp=lm[MIDDLE_MCP];
+  const angle=Math.atan2(mcp.x-w.x,-(mcp.y-w.y));
+  if(handState.prevAngle!==null){
+    let d=angle-handState.prevAngle;
+    if(d>Math.PI)d-=Math.PI*2; if(d<-Math.PI)d+=Math.PI*2;
+    handState.angleDelta=d;
+  }else{handState.angleDelta=0;}
+  handState.prevAngle=angle;
+}
+
+const ZOOM_SPEED=12, OPEN_THRESH=0.38, FIST_THRESH=0.28, ROT_SENS=2.8;
+
+function processGesture(){
+  if(!handState.detected)return;
+  const o=handState.openness;
+  if(Math.abs(handState.angleDelta)>0.004) targetAzimuth+=handState.angleDelta*ROT_SENS;
+  if(o>OPEN_THRESH) targetDistance-=(o-OPEN_THRESH)*ZOOM_SPEED;
+  else if(o<FIST_THRESH) targetDistance+=(FIST_THRESH-o)*ZOOM_SPEED;
+  targetDistance=THREE.MathUtils.clamp(targetDistance,MIN_DIST,MAX_DIST);
+}
+
+// ── 骨架 ──
+function drawSkeleton(lm){
+  handCtx.clearRect(0,0,240,180);
+  if(!lm||lm.length===0)return;
+  const w=240,h=180;
+  const conns=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[0,9],[9,10],[10,11],[11,12],[0,13],[13,14],[14,15],[15,16],[0,17],[17,18],[18,19],[19,20],[5,9],[9,13],[13,17]];
+  handCtx.strokeStyle='rgba(255,255,255,0.5)';handCtx.lineWidth=2;
+  for(const[a,b]of conns){handCtx.beginPath();handCtx.moveTo(lm[a].x*w,lm[a].y*h);handCtx.lineTo(lm[b].x*w,lm[b].y*h);handCtx.stroke();}
+  for(let i=0;i<lm.length;i++){
+    handCtx.beginPath();
+    handCtx.fillStyle=FINGER_TIPS.includes(i)?(handState.openness>OPEN_THRESH?'#66ff88':handState.openness<FIST_THRESH?'#ff6666':'rgba(255,255,255,0.8)'):'rgba(255,255,255,0.6)';
+    handCtx.arc(lm[i].x*w,lm[i].y*h,FINGER_TIPS.includes(i)?5:3,0,Math.PI*2);handCtx.fill();
+  }
+  handCtx.fillStyle='#fff';handCtx.font='12px "Segoe UI",sans-serif';
+  handCtx.fillText(`手势: ${handState.openness>OPEN_THRESH?'张开':handState.openness<FIST_THRESH?'握拳':'--'}  |  开度: ${(handState.openness*100).toFixed(0)}%`,8,h-8);
+}
+
+// ── MediaPipe ──
+async function initMediaPipe(){
+  const hands=new Hands({locateFile:(f)=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${f}`});
+  hands.setOptions({maxNumHands:1,modelComplexity:0,minDetectionConfidence:0.7,minTrackingConfidence:0.5});
+  hands.onResults((r)=>{
+    if(r.multiHandLandmarks&&r.multiHandLandmarks.length>0){analyzeHand(r.multiHandLandmarks[0]);drawSkeleton(r.multiHandLandmarks[0]);}
+    else{handState.detected=false;handState.prevAngle=null;drawSkeleton(null);}
+  });
+  const stream=await navigator.mediaDevices.getUserMedia({video:{width:480,height:360,facingMode:'user',frameRate:{ideal:30}}});
+  camVideo.srcObject=stream;await camVideo.play();
+  new Camera(camVideo,{onFrame:async()=>{await hands.send({image:camVideo});},width:480,height:360}).start();
+  loadingEl.style.opacity='0';setTimeout(()=>{loadingEl.style.display='none';},600);
+}
+
+// ── 动画 ──
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const dt=Math.min(clock.getDelta(),0.1);
+  processGesture();
+  updateCamera();
+
+  // 模型0（球体）
+  [m0.outer,m0.mid,m0.inner,m0.core].forEach((s,i)=>{
+    s.rotation.y+=dt*[0.07,0.05,0.04,0.06][i];
+  });
+  model0.rotation.y += dt*0.03;
+
+  // 模型1（正方体）
+  [m1.faces,m1.edges,m1.ring1,m1.ring2,m1.ring3,m1.ring4,m1.ring5].forEach((s,i)=>{
+    s.rotation.y+=dt*[0.05,0.05,0.04,0.03,0.025,0.02,0.015][i];
+  });
+  model1.rotation.y += dt*0.03;
+
+  // 星空
+  starsNear.rotation.y-=dt*0.02;starsNear.rotation.x+=dt*0.008;
+  starsFar.rotation.y-=dt*0.01;starsFar.rotation.x+=dt*0.004;
+
+  // 动态 size
+  const df=1+Math.max(0,(8-cameraDistance))*0.09;
+  if(currentModel===0){
+    [m0.outer,m0.mid,m0.inner,m0.core].forEach((s,i)=>{s.material.size=[0.045,0.045,0.04,0.035][i]*df;});
+    [m0.ring1,m0.ring2,m0.ring3].forEach((s,i)=>{s.material.size=[0.036,0.034,0.030][i]*df;});
+  } else {
+    [m1.faces,m1.edges].forEach(s=>{s.material.size=0.04*df;});
+    [m1.ring1,m1.ring2,m1.ring3,m1.ring4,m1.ring5].forEach((s,i)=>{s.material.size=[0.036,0.034,0.032,0.028,0.026][i]*df;});
+  }
+
+  const pulse=1+Math.sin(Date.now()*0.002)*0.02;
+  if(currentModel===0) m0.outer.material.opacity=0.92*pulse;
+
+  renderer.render(scene,camera);
+
+  distValEl.textContent=cameraDistance.toFixed(1);
+  gestureValEl.textContent=handState.openness>OPEN_THRESH?'张开':handState.openness<FIST_THRESH?'握拳':'--';
+  openValEl.textContent=(handState.openness*100).toFixed(0)+'%';
+  rotValEl.textContent=`${(cameraAzimuth*180/Math.PI%360).toFixed(0)}°`;
+  modelValEl.textContent=currentModel===0?'橙色星球':'红蓝立方体';
+  modelValEl.style.color=currentModel===0?'#ff9944':'#6677ee';
+}
+
+// ── 启动 ──
+window.addEventListener('resize',()=>{
+  renderer.setSize(window.innerWidth,window.innerHeight);
+  camera.aspect=window.innerWidth/window.innerHeight;camera.updateProjectionMatrix();
+});
+(async()=>{
+  try{await initMediaPipe();}catch(e){console.error(e);loadingEl.innerHTML='⚠️ 无法访问摄像头';loadingEl.style.color='#ff6666';}
+  animate();
+})();
+</script>
+</body>
+</html>
